@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Emit a macOS RAM snapshot as JSON."""
+"""Inspect this Mac's RAM pressure from the terminal."""
 
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import json
 import os
 import platform
 import re
 import subprocess
+import sys
+import time
 from typing import Any
 
 
@@ -158,7 +161,7 @@ def process_groups(processes: list[dict[str, Any]], limit: int = 20) -> list[dic
     return sorted(groups.values(), key=lambda group: group["rssBytes"], reverse=True)[:limit]
 
 
-def build_snapshot() -> dict[str, Any]:
+def build_snapshot(include_raw: bool = False) -> dict[str, Any]:
     vm_stat_raw = run(["vm_stat"])
     memory_pressure_raw = run(["memory_pressure"])
     swap_raw = run(["sysctl", "vm.swapusage"])
@@ -183,7 +186,7 @@ def build_snapshot() -> dict[str, Any]:
     detailed_used_bytes = detailed_used_pages * page_size
     processes = process_rows()
 
-    return {
+    snapshot = {
         "capturedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
         "host": platform.node(),
         "memory": {
@@ -211,16 +214,143 @@ def build_snapshot() -> dict[str, Any]:
         "swap": swap,
         "processGroups": process_groups(processes),
         "topProcesses": top_processes(processes),
-        "raw": {
+    }
+
+    if include_raw:
+        snapshot["raw"] = {
             "vmStat": vm_stat_raw,
             "memoryPressure": memory_pressure_raw,
             "swapUsage": swap_raw,
-        },
-    }
+        }
+
+    return snapshot
+
+
+def gib(value: int | None) -> str:
+    if value is None:
+        return "unknown"
+    return f"{value / GIB:.2f} GiB"
+
+
+def pressure_label(snapshot: dict[str, Any]) -> str:
+    memory = snapshot["memory"]
+    pressure = snapshot["pressure"]
+    swap = snapshot["swap"]
+    free_percent = pressure["systemWideFreePercent"]
+
+    if (
+        pressure["throttledPages"] > 0
+        or memory["usedPercent"] >= 95
+        or (free_percent is not None and free_percent <= 5)
+        or (swap["usedBytes"] and swap["usedBytes"] > 2 * GIB)
+    ):
+        return "critical"
+    if (
+        memory["usedPercent"] >= 90
+        or (free_percent is not None and free_percent <= 15)
+        or swap["usedBytes"]
+    ):
+        return "watch"
+    return "healthy"
+
+
+def format_snapshot(snapshot: dict[str, Any], limit: int) -> str:
+    memory = snapshot["memory"]
+    pressure = snapshot["pressure"]
+    swap = snapshot["swap"]
+    label = pressure_label(snapshot)
+
+    lines = [
+        f"mri-ram on {snapshot['host']} ({label})",
+        f"Captured: {snapshot['capturedAt']}",
+        "",
+        "Memory",
+        f"  Used:      {memory['usedGiB']:.2f} / {memory['totalGiB']:.2f} GiB ({memory['usedPercent']:.1f}%)",
+        f"  Available: {memory['availableGiB']:.2f} GiB",
+        f"  Free:      {pressure['systemWideFreePercent']}% system-wide",
+        "",
+        "Pressure",
+        f"  Swap:       {gib(swap['usedBytes'])} used / {gib(swap['totalBytes'])} total",
+        f"  Pageouts:   {pressure['pageouts']:,}",
+        f"  Swap in/out: {pressure['swapins']:,} / {pressure['swapouts']:,}",
+        f"  Compressor: {pressure['compressorPages']:,} resident pages, {pressure['compressedPages']:,} stored pages",
+        "",
+        f"Top process families by RSS (top {limit})",
+    ]
+
+    for group in snapshot["processGroups"][:limit]:
+        lines.append(
+            f"  {group['family'][:34]:34} {group['rssMiB']:>9.1f} MiB  {group['processCount']:>3} proc"
+        )
+
+    lines.extend(["", f"Top processes by RSS (top {limit})"])
+    for process in snapshot["topProcesses"][:limit]:
+        lines.append(
+            f"  {process['pid']:>6}  {process['rssMiB']:>9.1f} MiB  {process['name'][:44]}"
+        )
+
+    return "\n".join(lines)
+
+
+def positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return parsed
+
+
+def parser() -> argparse.ArgumentParser:
+    cli = argparse.ArgumentParser(
+        prog="mri-ram",
+        description="Show local RAM usage, memory pressure, swap, and top RSS processes on macOS.",
+    )
+    cli.add_argument("--json", action="store_true", help="print the snapshot as JSON")
+    cli.add_argument(
+        "--raw",
+        action="store_true",
+        help="include raw vm_stat, memory_pressure, and swap output in JSON",
+    )
+    cli.add_argument(
+        "--limit",
+        type=positive_int,
+        default=10,
+        help="number of process groups and processes to show in text output",
+    )
+    cli.add_argument(
+        "--watch",
+        type=positive_int,
+        metavar="SECONDS",
+        help="refresh text output every N seconds",
+    )
+    return cli
+
+
+def print_once(args: argparse.Namespace) -> None:
+    snapshot = build_snapshot(include_raw=args.raw)
+    if args.json:
+        print(json.dumps(snapshot, indent=2, sort_keys=True))
+        return
+
+    print(format_snapshot(snapshot, args.limit))
 
 
 def main() -> None:
-    print(json.dumps(build_snapshot(), indent=2, sort_keys=True))
+    args = parser().parse_args()
+    if args.json and args.watch:
+        parser().error("--watch is only supported for text output")
+
+    if not args.watch:
+        print_once(args)
+        return
+
+    try:
+        while True:
+            print("\033[2J\033[H", end="")
+            print_once(args)
+            sys.stdout.flush()
+            time.sleep(args.watch)
+    except KeyboardInterrupt:
+        print()
 
 
 if __name__ == "__main__":
